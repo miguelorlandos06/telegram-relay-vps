@@ -1,3 +1,3 @@
-module telegram_relay_vps
+module relay-native
 
 go 1.22

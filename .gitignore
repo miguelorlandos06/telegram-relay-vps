@@ -4,7 +4,6 @@
 *.env.local
 
 # Binarios
-/todus_relay_vps
 /bin/
 /dist/
 *.exe

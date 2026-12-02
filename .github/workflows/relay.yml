@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   run-relay:
-    name: Relay Server
+    name: Relay Server (TRP)
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
@@ -26,7 +26,7 @@ jobs:
         run: |
           curl -fsS -m 30 -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
             -H "Content-Type: application/json" \
-            -d "{\"chat_id\": \"${TG_GROUP_ID}\", \"text\": \"relay-server: iniciando en GitHub Actions (run ${GITHUB_RUN_NUMBER}). El selftest E2E (api.telegram.org:443 por el tunel + getMe) correra en breves y notificara el resultado.\"}" >/dev/null || echo "(aviso fallido, se continua)"
+            -d "{\"chat_id\": \"${TG_GROUP_ID}\", \"text\": \"relay-server (TRP): iniciando en GitHub Actions (run ${GITHUB_RUN_NUMBER}). Selftest E2E (handshake MTProto por el tunel) en breves.\"}" >/dev/null || echo "(aviso fallido, se continua)"
 
       - name: Cancelar run anterior si está corriendo
         continue-on-error: true
@@ -47,52 +47,45 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: '1.23'
           cache: true
 
-      - name: Setup Python (selftest)
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Dependencias Python (cryptography)
-        run: |
-          python3 -m pip install --quiet --disable-pip-version-check cryptography
-          python3 -c "import cryptography; print('cryptography', cryptography.__version__)"
-
       - name: Compilar relay
-        run: go build -o telegram_relay_vps .
+        run: |
+          test -z "$(gofmt -l .)" || { echo 'HAY FICHEROS SIN gofmt'; exit 1; }
+          go vet ./...
+          go build -trimpath -ldflags="-s -w" -o bin/server ./server
+          go build -trimpath -ldflags="-s -w" -o bin/client ./client
+          echo "compilación OK"
 
       - name: Ejecutar relay + selftest E2E
         env:
           PROXY_SHARED_SECRET: ${{ secrets.PROXY_SHARED_SECRET }}
           RELAY_BASE_URL: ${{ secrets.RELAY_BASE_URL }}
-          ALLOWLIST_DEFAULT: telegram
+          ALLOWLIST_DEFAULT: "true"
           LOG_LEVEL: info
-          POLL_INTERVAL: "0.03"
-          CHUNK_SIZE: "2097152"
-          WINDOW_SIZE: "64"
-          ACK_EVERY: "16"
-          HTTP_RETRIES: "3"
-          HTTP_TIMEOUT: "30"
-          CONNECT_TIMEOUT: "30"
-          QUEUE_POLL_INTERVAL: "0.5"
-          MAX_SESSIONS: "64"
-          UDP_BATCH_COUNT: "256"
-          UDP_BATCH_DELAY_MS: "0"
-          UDP_BATCH_MAX_BYTES: "524288"
-          UDP_MAX_FLOWS: "1024"
-          UDP_POLL_INTERVAL: "0.02"
-          UDP_UPLOAD_WORKERS: "8"
-          RELAY_DELETE_AFTER_READ: "true"
+          LIST_INTERVAL_MS: "50"
+          LIST_MAX_KEYS: "200"
+          HTTP_TIMEOUT: "20"
+          READ_FIRST_MS: "250"
+          READ_GAP_MS: "35"
+          RESP_CHUNK: "65536"
+          PET_WINDOW: "256"
+          PET_WAIT: "10"
+          MAX_CONNS: "512"
+          MAX_CONNS_PER_UID: "64"
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_GROUP_ID: ${{ secrets.TG_GROUP_ID }}
         run: |
-          timeout 16200 ./telegram_relay_vps &
+          timeout 16200 ./bin/server &
           RELAY_PID=$!
-          sleep 10
-          echo "=== SELFTEST E2E: api.telegram.org:443 por el túnel + getMe ==="
-          python3 client/selftest.py || echo "SELFTEST_FALLO (el relay continúa)"
+          sleep 8
+          echo "=== SELFTEST E2E: handshake MTProto (req_pq → resPQ) por el túnel ==="
+          for i in 1 2 3; do
+            ./bin/client -mode mtproto -dc 149.154.167.51:443 && break
+            echo "(reintento selftest $i)"
+            sleep 5
+          done
           echo "=== el relay sigue corriendo (primer plano) ==="
           wait "$RELAY_PID" || true
 

@@ -1,170 +1,109 @@
-# telegram_relay_vps
+# telegram-relay-vps
 
-Relay de túnel TCP/UDP sobre almacenamiento S3 para **Telegram**, escrito en Go 1.22 usando **solo la biblioteca estándar** (sin dependencias externas). Es el punto de salida (egress) del transporte de **Telegram Relay**: el cliente Android encapsula MTProto en peticiones S3 anónimas y este relay las reenvía a los datacenters de Telegram.
+Relay de Telegram sobre un bucket S3 anónimo (protocolo **TRP v1** — Telegram Relay Protocol). Este servidor corre en el lado con internet sano, monitoriza constantemente el bucket y tiende un puente entre la APK (que solo puede hablar HTTP contra el S3) y los datacenters de Telegram.
 
-> Adaptación para Telegram del relay original: allowlist con soporte **CIDR** preconfigurada con los rangos de los DC de Telegram (`149.154.160.0/20`, `91.108.0.0/16`), renombrado de variables (`RELAY_BASE_URL` con compatibilidad `TODUS_BASE_URL`), defaults de **velocidad máxima** (poll 30 ms, ventana 32, chunks 512 KB, HTTP/2), y workflow de GitHub Actions con `ALLOWLIST_DEFAULT=telegram`.
+Diseñado para redes rotas (Cuba): si el único protocolo que llega es HTTPS a un bucket S3, Telegram completo viaja igual.
 
-## Arquitectura
+## Cómo funciona
 
 ```
-Telegram Relay (APK) ──(HTTP PUT/GET/DELETE anónimo)──> Bucket S3
-                                                            ▲
-                                                            │ sondeo (poll)
-                                                            │
-                                                        Relay (este binario)
-                                                            │
-                                                            ▼ net.Dial TCP/UDP
-                                                    DC de Telegram (MTProto)
-                                  149.154.160.0/20 · 91.108.0.0/16 · api.telegram.org
+APK (TDLib parcheado) ── pet_user_<uid>_id_<r64>.bin ──►  bucket S3  ──►  server (LIST cada 50 ms)
+APK (polling GET exacto) ◄── resp_user_<uid>_id_<r64>[_k].bin ◄──────── server ──► DC de Telegram (TCP)
 ```
 
-- **Transporte encubierto**: todo se ve como peticiones S3 anónimas con `User-Agent: curl/8.23.0` (configurable vía `USER_AGENT`).
-- **Protocolo**: frames `TDV2` (TCP), lotes `TDU2` (UDP), sobres `TDS2` (legacy HMAC) y `TDS3` (HMAC + AES-GCM cifrado).
-- **Store-and-forward**: no hay conexión directa cliente↔relay; la coordinación es por convención de llaves `_v2_*` en el bucket.
-- **TDLib no toca un proxy**: en el cliente, TDLib conecta a un servidor SOCKS5 embebido en `127.0.0.1` que implementa este protocolo; para TDLib es su conexión directa al servidor.
+- **La APK nunca hace LIST**: conoce el nombre exacto de la respuesta porque deriva del id aleatorio de 64 caracteres de su propia petición.
+- **Servidor LIST constante**: un LIST cada `LIST_INTERVAL_MS` (50 ms por defecto), hasta 4 en vuelo; cada petición se procesa en su propia goroutine.
+- **Cadenas de respuesta**: cuando el DC responde más de lo que cabe en un chunk, el servidor publica `resp_..._<r64>_1.bin`, `_2`, … con el flag `MORE`; la APK sigue la cadena.
+- **Push en reposo**: sin peticiones en vuelo, el servidor publica actualizaciones en `resp_user_<uid>_c<conn>_push_<n>[_k].bin` (contador incremental que la APK sondea).
+- **Orden garantizado por rseq**: cada chunk lleva un contador global `rseq` por conexión; la APK reordena por `rseq` y el byte-stream de MTProto nunca se corrompe aunque el polling se cruce.
+- **Sobre TDS3 autenticado y cifrado**: cada objeto en el bucket viaja como `TDS3 | HMAC-SHA256(secreto, clave‖0‖blob) | AES-256-GCM(payload)`. El bucket solo ve tráfico S3 opaco e indistinguible de `curl`.
+- **Allowlist de Telegram**: por defecto solo se aceptan destinos en los rangos oficiales de los DC de Telegram (anti open-proxy).
 
-## Ficheros
+## Nombres de objetos
 
-| Fichero | Función |
-| --- | --- |
-| `main.go` | Worker, manejo de sesión TCP/UDP, shutdown graceful, heartbeat |
-| `config.go` | `Settings`, carga desde `.env` / variables de entorno |
-| `protocol.go` | Frames `TDV2`, lotes `TDU2`, helpers de llaves |
-| `store.go` | Cliente HTTP S3 (HTTP/2), sobres `TDS2`/`TDS3`, backoff, métricas |
-| `crypto.go` | Derivación de clave AES-256 y cifrado AES-GCM |
-| `allowlist.go` | Filtro de destinos con soporte CIDR (anti open-proxy) |
-| `logger.go` | `log/slog` JSON a stdout |
-| `shutdown.go` | Captura SIGTERM/SIGINT → context cancel |
-
-## Protocolo (referencia para implementar clientes)
-
-Llaves en el bucket (prefijo `_v2_`):
-
-| Llave | Dirección | Contenido |
+| Objeto | Dirección | Contenido |
 | --- | --- | --- |
-| `_v2_queue.txt` (o `_v2_queue_N.txt`, N=0..3) | c→s | IDs de sesión (uno por línea) |
-| `_v2_target_{id}.json` | c→s | `{"version":2,"mode":"tcp"\|"udp","host":...,"port":...}` |
-| `_v2_status_{id}.json` | s→c | `{"state":"ready"\|"closed"\|"error",...}` |
-| `_v2_close_{id}.txt` | c→s | presencia = cerrar sesión |
-| `_v2_{dir}_{id}_{seq:016d}.bin` | bidireccional | frame `TDV2` dentro de sobre `TDS2`/`TDS3` |
-| `_v2_ack_{dir}_{id}.txt` | bidireccional | contador de frames recibidos |
-| `_v2_fin_{dir}_{id}.txt` | bidireccional | contador de frames enviados (fin de stream) |
+| `pet_user_<uid>_id_<r64>.bin` | APK → servidor | trama TRP (SYN/FIN/DATA) |
+| `resp_user_<uid>_id_<r64>.bin` | servidor → APK | respuesta chunk 0 |
+| `resp_user_<uid>_id_<r64>_<k>.bin` | servidor → APK | respuesta chunk k≥1 |
+| `resp_user_<uid>_c<conn>_push_<n>.bin` | servidor → APK | push chunk 0 |
+| `resp_user_<uid>_c<conn>_push_<n>_<k>.bin` | servidor → APK | push chunk k≥1 |
 
-`dir` ∈ `c2s` (cliente→servidor) / `s2c` (servidor→cliente).
+`<uid>` es el id de Telegram del usuario (o un id de instalación estable pre-autorización), `<r64>` un id aleatorio de 64 hex, `<conn>` un id de conexión virtual de 64 bits.
 
-Frame `TDV2` (21 bytes de cabecera + payload):
+## Protocolo TRP v1
 
-```
-"TDV2" | ver:1 | seq:u64BE | len:u32BE | crc32(payload):u32BE | payload
-```
-
-Sobre `TDS3` (cifrado, default):
+Cabecera de petición (18 B, big-endian):
 
 ```
-"TDS3" | HMAC-SHA256(key || 0x00 || blob):32 | nonce(12) || AES-256-GCM(payload)
+"TRP1" | flags u8 | seq u32 | conn u64 | rsv u8 | [target (SYN)] | payload
 ```
 
-Sobre `TDS2` (legacy):
+- `SYN (0x01)`: abrir conexión; payload inicial = `len_host u8 | host | port u16` + primeros bytes del stream.
+- `DATA`: payload del stream TCP hacia el DC.
+- `FIN (0x02)`: cierre de escritura del cliente.
+
+Cabecera de respuesta (9 B):
 
 ```
-"TDS2" | HMAC-SHA256(key || 0x00 || payload):32 | payload
+"TRP1" | flags u8 | rseq u32 | payload
 ```
 
-Clave AES: `HMAC-SHA256(secret, "todus-relay-v1/encryption-key")`.
-
-Flujo TCP del cliente: PUT target → PUT queue (id) → esperar `status=ready` → PUT frames `c2s` (seq 0..) → poll GET frames `s2c` → PUT ack `c2s` periódicamente → `fin c2s` + `close` para terminar.
+- `SYNACK (0x01)`: conexión establecida.
+- `MORE (0x04)`: hay un chunk k+1 en la cadena.
+- `FINACK (0x02)`: conexión cerrada por el servidor.
+- `ERROR (0x08)`: payload = `código u8 | mensaje`.
 
 ## Configuración
 
-Copia `.env.example` a `.env` y rellena los valores, o define las variables de entorno directamente. Las variables críticas:
+Variables de entorno (ver `.env.example`):
 
-| Variable | Default | Descripción |
+| Variable | Defecto | Descripción |
 | --- | --- | --- |
-| `PROXY_SHARED_SECRET` | (obligatorio) | Secreto HMAC + AES en hex, mínimo 32 bytes. `openssl rand -hex 32`. Debe coincidir con el del APK. |
-| `RELAY_BASE_URL` | `https://s3.todus.cu/stickers` | URL del bucket (acepta `TODUS_BASE_URL` legacy) |
-| `ENCRYPTION_ENABLED` | `true` | Cifrado AES-GCM del payload (sobre `TDS3`) |
-| `ALLOWLIST` | (vacío) | Reglas `host:port` / `CIDR:port` separadas por coma. Vacío = permitir todo (warning) |
-| `ALLOWLIST_DEFAULT` | (vacío) | `telegram` = si `ALLOWLIST` está vacío, restringir automáticamente a los DC de Telegram |
-| `HEARTBEAT_INTERVAL` | `60` | Segundos entre logs de heartbeat |
-| `SESSION_MAX_DURATION` | `14400` (4h) | Duración máxima por sesión |
-| `SHUTDOWN_TIMEOUT` | `20` | Segundos de gracia tras SIGTERM |
-| `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
-| `WRITE_TIMEOUT` | `15` | Timeout de escritura al destino TCP |
+| `RELAY_BASE_URL` | `https://s3.todus.cu/public/telegram/relay` | URL del bucket |
+| `PROXY_SHARED_SECRET` | — | **obligatorio**, hex de 32+ bytes; igual que la APK |
+| `ENCRYPTION_ENABLED` | `true` | sobres TDS3 (AES-GCM); `false` = TDS2 legacy |
+| `LIST_INTERVAL_MS` | `50` | cadencia del LIST (hasta 4 en vuelo) |
+| `LIST_MAX_KEYS` | `200` | objetos por LIST |
+| `READ_FIRST_MS` | `250` | espera del primer byte del DC tras un pet |
+| `READ_GAP_MS` | `35` | silencio que cierra una cadena de respuesta |
+| `RESP_CHUNK` | `65536` | tamaño máx de chunk de respuesta |
+| `PET_WINDOW` / `PET_WAIT` | `256` / `10s` | reorder de pets desordenados |
+| `MAX_CONNS` / `MAX_CONNS_PER_UID` | `512` / `64` | límites de conexiones virtuales |
+| `ALLOWLIST_DEFAULT` | `true` | restringir destinos a los DC de Telegram |
+| `SESSION_MAX_DURATION` | `4h` | vida máx de una conexión virtual |
+| `LOG_LEVEL` | `info` | `debug` para trazas del bucket |
 
-Tuning de velocidad (defaults para máxima velocidad): `POLL_INTERVAL=0.03`, `CHUNK_SIZE=524288`, `WINDOW_SIZE=32`, `ACK_EVERY=8`, `QUEUE_POLL_INTERVAL=0.15`.
-
-## Desarrollo local
-
-```bash
-make vet          # go vet
-make test         # go test
-make race         # go test -race
-make build        # genera ./telegram_relay_vps
-./telegram_relay_vps # corre con .env en CWD
-```
-
-Requisitos: Go 1.22+.
-
-## Despliegue en VPS (systemd)
-
-```ini
-# /etc/systemd/system/telegram-relay.service
-[Unit]
-Description=Telegram Relay VPS
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-WorkingDirectory=/opt/telegram_relay_vps
-ExecStart=/opt/telegram_relay_vps/telegram_relay_vps
-Restart=always
-RestartSec=5
-# Hardening básico
-NoNewPrivileges=true
-ProtectSystem=strict
-ReadWritePaths=/opt/telegram_relay_vps
-
-[Install]
-WantedBy=multi-user.target
-```
+## Uso
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now telegram-relay
-journalctl -u telegram-relay -f
+RELAY_BASE_URL=https://s3.todus.cu/public/telegram/relay \
+PROXY_SHARED_SECRET=<hex64> ./bin/server
 ```
 
-## Despliegue en Docker
+Cliente de referencia (prueba E2E de handshake MTProto por el túnel):
 
 ```bash
-docker build -t telegram_relay_vps .
-docker run -d --restart=always \
-  -e PROXY_SHARED_SECRET=<hex> \
-  -e RELAY_BASE_URL=https://mi-bucket/prefijo \
-  -e ALLOWLIST_DEFAULT=telegram \
-  telegram_relay_vps
+./bin/client -mode mtproto -dc 149.154.167.51:443
+# iter 0: resPQ OK (85 bytes) — RTT 320ms
 ```
 
-## Despliegue en GitHub Actions
+Otros modos del cliente: `bench` (latencia N iteraciones), `http` (descarga por el túnel), `ratetest` (sonda de rate-limit del bucket), `bridge` (puente TCP local).
 
-El repo incluye dos workflows:
+## Compilar
 
-- `.github/workflows/ci.yml` — CI: `go vet`, `go test -race`, build en cada push/PR.
-- `.github/workflows/relay.yml` — Ejecuta el relay en schedule (máx 6h/job, se relanza solo). Captura SIGTERM para shutdown graceful.
+```bash
+make all        # bin/server + bin/client + bin/xtest
+make server
+make client
+```
 
-Secrets recomendados del repo: `PROXY_SHARED_SECRET`, `RELAY_BASE_URL`, `ALLOWLIST`, `GH_TOKEN`.
+## Despliegue
 
-## Modelo de seguridad
+- **GitHub Actions** (recomendado): el workflow `relay-server` compila el servidor, ejecuta el selftest E2E (handshake MTProto real contra un DC de Telegram por el túnel) y mantiene el relay corriendo con relanzamiento automático. Configura los secrets `PROXY_SHARED_SECRET`, `RELAY_BASE_URL`, `TG_BOT_TOKEN`, `TG_GROUP_ID` y `GH_TOKEN`.
+- **Docker**: `docker build -t telegram-relay-vps . && docker run --rm -e PROXY_SHARED_SECRET=… telegram-relay-vps`.
+- **Binario directo**: `make server && ./bin/server`.
 
-- **Autenticación**: HMAC-SHA256 con clave de 32+ bytes, comparación de tiempo constante, binding de la llave al MAC (anti relocalización).
-- **Cifrado**: AES-256-GCM con clave derivada del secreto. El payload es ilegible sin el secreto incluso con acceso de lectura al bucket.
-- **Allowlist**: con `ALLOWLIST_DEFAULT=telegram` o `ALLOWLIST` explícito, solo se aceptan los DC de Telegram; el resto se rechaza con `status=error`.
-- **TLS**: verificado por defecto (`InsecureSkipVerify` solo si `RELAY_VERIFY_TLS=false`).
+## Cliente de la APK
 
-## Compatibilidad con clientes legacy
-
-Si `ENCRYPTION_ENABLED=true` (default), el relay **escribe** sobres `TDS3` (cifrados) pero **lee** tanto `TDS2` como `TDS3`.
-
-## Licencia
-
-Código del usuario. Ver repositorio original.
+La APK es [`telegram-x-relay`](https://github.com/miguelorlandos06/telegram-x-relay): Telegram X con TDLib parcheado que usa este transporte de forma nativa (sin SOCKS5, sin listener TCP). Toda la lógica cliente del protocolo TRP vive en `client/client.go` de este repo — es la plantilla exacta de `RelayConnection.java` de la APK.

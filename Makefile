@@ -1,28 +1,29 @@
-.PHONY: all build run test vet race fmt clean
+# ─── telegram-relay-vps: relay TRP sobre S3 ───
+# bin/server  → servidor (monitoriza el bucket, conecta con los DC)
+# bin/client  → cliente de referencia (mtproto | bench | http | ratetest | bridge)
+# bin/xtest   → test de compatibilidad Go↔Java del protocolo
 
 GO ?= go
+LDFLAGS := -trimpath -ldflags="-s -w"
 
-all: vet test build
+.PHONY: all server client xtest clean fmt vet
 
-build:
-	$(GO) build -trimpath -ldflags="-s -w" -o telegram_relay_vps .
+all: server client xtest
 
-run:
-	$(GO) run .
+server:
+	$(GO) build $(LDFLAGS) -o bin/server ./server
 
-test:
-	$(GO) test ./...
+client:
+	$(GO) build $(LDFLAGS) -o bin/client ./client
 
-# race detector: requiere CGO habilitado (CGO_ENABLED=1 por defecto en Linux)
-race:
-	$(GO) test -race -count=1 ./...
-
-vet:
-	$(GO) vet ./...
+xtest:
+	$(GO) build $(LDFLAGS) -o bin/xtest ./xtest
 
 fmt:
 	$(GO) fmt ./...
 
+vet:
+	$(GO) vet ./...
+
 clean:
-	rm -f telegram_relay_vps
-	$(GO) clean -testcache
+	rm -rf bin
